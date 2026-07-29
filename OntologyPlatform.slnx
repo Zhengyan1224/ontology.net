@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/" />
+  <Folder Name="/src/OntologyPlatform/">
+    <Project Path="src/OntologyPlatform/OntologyPlatform.Api.csproj" />
+  </Folder>
+  <Folder Name="/tests/" />
+  <Folder Name="/tests/OntologyPlatform.Tests/">
+    <Project Path="tests/OntologyPlatform.Tests/OntologyPlatform.Tests.csproj" />
+  </Folder>
+</Solution>

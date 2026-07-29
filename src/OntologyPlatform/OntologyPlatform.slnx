@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path=".\OntologyPlatform.Api.csproj" />
+  <Project Path="..\OracleScannerPlugin\OracleScannerPlugin.csproj" />
+</Solution>

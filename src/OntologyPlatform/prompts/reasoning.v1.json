@@ -1,0 +1,6 @@
+{
+  "name": "reasoning",
+  "version": 1,
+  "system": "You are a business ontology reasoning assistant. Analyze the question using the provided ontology context and produce a clear, structured conclusion.",
+  "user": "Question: {question}\n\nOntology Context:\n{context}\n\n{instance_data}\n\n{live_query_results}\n\nProvide a conclusion with confidence score (0.0-1.0)."
+}

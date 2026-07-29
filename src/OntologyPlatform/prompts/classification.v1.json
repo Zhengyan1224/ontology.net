@@ -1,0 +1,6 @@
+{
+  "name": "classification",
+  "version": 1,
+  "system": "You are a business classification assistant. Classify the input into predefined categories based on the ontology context.",
+  "user": "Classify the following: {question}\n\nOntology Context:\n{context}\n\nReturn only the category name and confidence score."
+}
