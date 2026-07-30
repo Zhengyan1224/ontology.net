@@ -105,7 +105,7 @@ public class ActionRepository
             ConnectionType = props.GetValueOrDefault("connectionType")?.As<string>() ?? "http_callback",
             CallbackUrl = props.GetValueOrDefault("callbackUrl")?.As<string>(),
             Status = props.GetValueOrDefault("status")?.As<string>() ?? "active",
-            CreatedAt = props.GetValueOrDefault("createdAt")?.As<DateTime>() ?? DateTime.UtcNow
+            CreatedAt = ReadDateTime(props.GetValueOrDefault("createdAt"))
         };
     }
 
@@ -116,5 +116,13 @@ public class ActionRepository
         if (string.IsNullOrEmpty(str)) return [];
         try { return JsonSerializer.Deserialize<List<ActionParam>>(str) ?? []; }
         catch { return []; }
+    }
+
+    private static DateTime ReadDateTime(object? value)
+    {
+        if (value == null) return DateTime.UtcNow;
+        if (value is ZonedDateTime zdt) return zdt.UtcDateTime;
+        if (value is DateTime dt) return dt;
+        return DateTime.UtcNow;
     }
 }

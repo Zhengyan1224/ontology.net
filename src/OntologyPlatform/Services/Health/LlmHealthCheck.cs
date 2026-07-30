@@ -17,10 +17,20 @@ public class LlmHealthCheck : IHealthCheck
     {
         try
         {
-            using var response = await _chatHttp.GetAsync("/models", ct);
-            return response.IsSuccessStatusCode
-                ? HealthCheckResult.Healthy("Endpoint reachable")
-                : HealthCheckResult.Degraded($"LLM returned {response.StatusCode}");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(5));
+            using var response = await _chatHttp.GetAsync("/models", cts.Token);
+            return response.StatusCode switch
+            {
+                System.Net.HttpStatusCode.OK => HealthCheckResult.Healthy("LLM endpoint reachable"),
+                System.Net.HttpStatusCode.NotFound => HealthCheckResult.Healthy("LLM endpoint reachable (no /models endpoint)"),
+                System.Net.HttpStatusCode.Unauthorized => HealthCheckResult.Degraded("LLM endpoint reachable, auth failed"),
+                _ => HealthCheckResult.Degraded($"LLM returned {response.StatusCode}")
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return HealthCheckResult.Degraded("LLM endpoint timeout after 5s");
         }
         catch (Exception ex)
         {

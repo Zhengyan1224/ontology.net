@@ -131,9 +131,17 @@ public class RuleRepository
             ActionStructured = ParseJsonElement(props.GetValueOrDefault("actionStructured")),
             Priority = props.GetValueOrDefault("priority")?.As<int>() ?? 100,
             State = props.GetValueOrDefault("state")?.As<string>() ?? "draft",
-            CreatedAt = props.GetValueOrDefault("createdAt")?.As<DateTime>() ?? DateTime.UtcNow,
-            UpdatedAt = props.GetValueOrDefault("updatedAt")?.As<DateTime>() ?? DateTime.UtcNow
+            CreatedAt = ReadDateTime(props.GetValueOrDefault("createdAt")),
+            UpdatedAt = ReadDateTime(props.GetValueOrDefault("updatedAt"))
         };
+    }
+
+    private static DateTime ReadDateTime(object? value)
+    {
+        if (value == null) return DateTime.UtcNow;
+        if (value is ZonedDateTime zdt) return zdt.UtcDateTime;
+        if (value is DateTime dt) return dt;
+        return DateTime.UtcNow;
     }
 
     private static JsonElement? ParseJsonElement(object? value)

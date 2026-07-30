@@ -65,7 +65,7 @@ builder.Services.AddSingleton(config.Audit);
 builder.Services.AddSingleton(config.Ontology);
 builder.Services.AddSingleton(config.Callbacks);
 
-builder.Services.AddSingleton(config.DataSources);
+builder.Services.Configure<DataSourcesConfig>(builder.Configuration.GetSection("Ontology:DataSources"));
 builder.Services.AddSingleton(config.McpEvents);
 builder.Services.AddSingleton<Microsoft.Extensions.Options.IOptions<McpEventsConfig>>(
     sp => Microsoft.Extensions.Options.Options.Create(config.McpEvents));
@@ -92,14 +92,18 @@ builder.Services.AddSingleton<CallbackTargetService>();
 builder.Services.AddHttpClient("LlmChat", (sp, client) =>
 {
     var llmConfig = sp.GetRequiredService<LlmConfig>();
-    client.BaseAddress = new Uri(llmConfig.Endpoint);
+    var endpoint = llmConfig.Endpoint.TrimEnd('/') + "/";
+    client.BaseAddress = new Uri(endpoint);
     client.DefaultRequestHeaders.Add("Authorization", $"Bearer {llmConfig.ApiKey}");
+    client.Timeout = TimeSpan.FromMinutes(10);
 });
 builder.Services.AddHttpClient("LlmEmbedding", (sp, client) =>
 {
     var embeddingConfig = sp.GetRequiredService<EmbeddingConfig>();
-    client.BaseAddress = new Uri(embeddingConfig.Endpoint);
+    var embedEndpoint = embeddingConfig.Endpoint.TrimEnd('/') + "/";
+    client.BaseAddress = new Uri(embedEndpoint);
     client.DefaultRequestHeaders.Add("Authorization", $"Bearer {embeddingConfig.ApiKey}");
+    client.Timeout = TimeSpan.FromMinutes(10);
 });
 builder.Services.AddSingleton<ILlmService, OpenAiLlmService>();
 
@@ -124,6 +128,7 @@ builder.Services.AddSingleton<DepthProfileResolver>();
 builder.Services.AddSingleton<LiveQueryExecutor>();
 builder.Services.AddHostedService<CacheCleanupWorker>();
 builder.Services.AddSingleton<McpToolService>();
+builder.Services.AddSingleton<ScanResultStore>();
 
 builder.Services.AddSingleton<ISchemaScanner, PostgresSchemaScanner>();
 builder.Services.AddSingleton<ISchemaScanner, MySqlSchemaScanner>();
@@ -254,8 +259,8 @@ authApi.MapPost("/login", (UserStore users, JwtConfig config, LoginRequest req) 
     return Results.Ok(new LoginResponse { Token = tokenHandler.WriteToken(token) });
 });
 
-api.MapGet("/entity-types", async (EntityTypeRepository repo, string? filter) =>
-    await repo.GetAllAsync(filter));
+api.MapGet("/entity-types", async (EntityTypeRepository repo, string? filter, string? group) =>
+    await repo.GetAllAsync(filter, group));
 
 api.MapGet("/entity-types/{name}", async (EntityTypeRepository repo, string name) =>
 {
@@ -288,8 +293,14 @@ api.MapDelete("/entity-types/{name}", async (EntityTypeRepository repo, string n
     return Results.NoContent();
 });
 
-api.MapGet("/relationships", async (RelationshipRepository repo, string? filter) =>
-    await repo.GetAllAsync(filter));
+api.MapGet("/relationships", async (RelationshipRepository repo, string? filter, string? group) =>
+    await repo.GetAllAsync(filter, group));
+
+api.MapGet("/relationships/{name}", async (RelationshipRepository repo, string name) =>
+{
+    var result = await repo.GetByNameAsync(name);
+    return result is not null ? Results.Ok(result) : Results.NotFound();
+});
 
 api.MapPost("/relationships", async (RelationshipRepository repo, ConsistencyChecker checker, OntologyPlatform.Models.Relationship relationship) =>
 {
@@ -297,6 +308,13 @@ api.MapPost("/relationships", async (RelationshipRepository repo, ConsistencyChe
     await repo.CreateAsync(relationship);
     await checker.AssertNoViolationsAsync();
     return Results.Created($"/api/relationships/{relationship.Name}", relationship);
+});
+
+api.MapPut("/relationships/{name}", async (RelationshipRepository repo, ConsistencyChecker checker, string name, OntologyPlatform.Models.Relationship relationship) =>
+{
+    await repo.UpdateAsync(name, relationship);
+    await checker.AssertNoViolationsAsync();
+    return Results.Ok(relationship);
 });
 
 api.MapDelete("/relationships/{name}", async (RelationshipRepository repo, string name) =>
@@ -621,8 +639,17 @@ api.MapPost("/suggestions/relationships", async (SemiAutoBuilderService builder,
 api.MapGet("/datasources", (SchemaScannerRegistry registry) =>
     Results.Ok(registry.ListDataSources()));
 
+api.MapGet("/datasources/{id}", (SchemaScannerRegistry registry, string id) =>
+{
+    var source = registry.GetDataSource(id);
+    return source is not null ? Results.Ok(source) : Results.NotFound();
+});
+
 api.MapGet("/datasources/providers", (SchemaScannerRegistry registry) =>
     Results.Ok(registry.SupportedProviders));
+
+api.MapGet("/datasources/groups", (SchemaScannerRegistry registry) =>
+    Results.Ok(registry.ListDataSources().Select(s => s.Group).Where(g => !string.IsNullOrEmpty(g)).Distinct().OrderBy(g => g).ToList()));
 
 api.MapPost("/datasources", (SchemaScannerRegistry registry, DataSourceConfig source) =>
 {
@@ -640,6 +667,15 @@ api.MapPost("/datasources", (SchemaScannerRegistry registry, DataSourceConfig so
 api.MapDelete("/datasources/{id}", (SchemaScannerRegistry registry, string id) =>
     registry.RemoveDataSource(id) ? Results.NoContent() : Results.NotFound());
 
+api.MapPut("/datasources/{id}", (SchemaScannerRegistry registry, string id, DataSourceConfig source) =>
+{
+    var existing = registry.GetDataSource(id);
+    if (existing == null) return Results.NotFound();
+    source.Id = id;
+    try { return Results.Ok(registry.RegisterDataSource(source)); }
+    catch (ArgumentException ex) { return Results.BadRequest(new McpError { Message = ex.Message }); }
+});
+
 api.MapGet("/datasources/{id}/test", async (SchemaScannerRegistry registry, string id) =>
 {
     var source = registry.GetDataSource(id);
@@ -649,7 +685,7 @@ api.MapGet("/datasources/{id}/test", async (SchemaScannerRegistry registry, stri
     return Results.Ok(new DatasourceTestResponse { Connected = ok });
 });
 
-api.MapPost("/datasources/{id}/scan", async (SchemaScannerRegistry registry, SemiAutoBuilderService builder, EntityTypeRepository repo, string id) =>
+api.MapPost("/datasources/{id}/scan", async (SchemaScannerRegistry registry, ScanResultStore scanStore, string id) =>
 {
     var source = registry.GetDataSource(id);
     if (source == null) return Results.NotFound();
@@ -659,21 +695,94 @@ api.MapPost("/datasources/{id}/scan", async (SchemaScannerRegistry registry, Sem
     var procedures = source.ScanProcedures ? await registry.ScanProceduresWithFiltersAsync(source) : [];
     var queryTables = await registry.ScanCustomQueriesAsync(source);
 
-    var allTables = tables.Concat(queryTables).ToList();
-    var entities = await builder.SuggestEntitiesAsync(allTables, views, procedures);
-    var relationships = await builder.SuggestRelationshipsAsync(allTables, entities);
-
     source.LastScanAt = DateTime.UtcNow;
+
+    scanStore.Store(source.Id, new ScanData
+    {
+        Tables = tables,
+        Views = views,
+        Procedures = procedures,
+        CustomQueries = queryTables
+    });
 
     return Results.Ok(new ScanResponse
     {
         DataSource = source.Name,
         ScannedTables = tables.Count + queryTables.Count,
         ScannedViews = views.Count,
-        ScannedProcedures = procedures.Count,
+        ScannedProcedures = procedures.Count
+    });
+});
+
+api.MapPost("/datasources/{id}/suggest", async (SchemaScannerRegistry registry, SemiAutoBuilderService builder, ScanResultStore scanStore, string id) =>
+{
+    var source = registry.GetDataSource(id);
+    if (source == null) return Results.NotFound();
+
+    var scanData = scanStore.Get(id);
+    if (scanData == null)
+        return Results.BadRequest(new McpError { Code = "NO_SCAN_DATA", Message = "No scan data found. Run a scan first." });
+
+    var allTables = scanData.Tables.Concat(scanData.CustomQueries).ToList();
+    var entities = await builder.SuggestEntitiesAsync(allTables, scanData.Views, scanData.Procedures);
+    var relationships = await builder.SuggestRelationshipsAsync(allTables, entities);
+
+    scanStore.StoreSuggest(source.Id, new SuggestData { Entities = entities, Relationships = relationships });
+
+    return Results.Ok(new SuggestResponse
+    {
+        DataSource = source.Name,
         Entities = entities,
         Relationships = relationships
     });
+});
+
+api.MapPost("/datasources/{id}/suggest/apply", async (SchemaScannerRegistry registry, ScanResultStore scanStore, EntityTypeRepository entityRepo, RelationshipRepository relationshipRepo, string id, string? mode) =>
+{
+    var source = registry.GetDataSource(id);
+    if (source == null) return Results.NotFound();
+
+    var suggestData = scanStore.GetSuggest(id);
+    if (suggestData?.Entities == null && suggestData?.Relationships == null)
+        return Results.BadRequest(new McpError { Code = "NO_SUGGEST_DATA", Message = "No suggestion data found. Run suggest first." });
+
+    // replace mode: delete existing entities/relationships with same group
+    if (mode == "replace" && !string.IsNullOrEmpty(source.Group))
+    {
+        await entityRepo.DeleteByGroupAsync(source.Group);
+        await relationshipRepo.DeleteByGroupAsync(source.Group);
+    }
+
+    var created = new List<string>();
+    foreach (var suggestion in suggestData.Entities ?? [])
+    {
+        var entity = new EntityType
+        {
+            Name = suggestion.Name,
+            Description = suggestion.Description,
+            Attributes = suggestion.Attributes ?? [],
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow
+        };
+        await entityRepo.CreateAsync(entity, source.Group);
+        created.Add($"entity:{suggestion.Name}");
+    }
+
+    foreach (var suggestion in suggestData.Relationships ?? [])
+    {
+        var rel = new Relationship
+        {
+            Name = suggestion.Name,
+            Description = suggestion.Description,
+            SourceEntityType = suggestion.SourceEntity,
+            TargetEntityType = suggestion.TargetEntity,
+            CreatedAt = DateTime.UtcNow
+        };
+        await relationshipRepo.CreateAsync(rel, source.Group);
+        created.Add($"relationship:{suggestion.Name}");
+    }
+
+    return Results.Ok(new ApplySuggestResponse { Applied = created });
 });
 
 api.MapPost("/datasources/{id}/scan-raw", async (SchemaScannerRegistry registry, string id) =>

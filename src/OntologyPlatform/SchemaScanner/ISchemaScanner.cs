@@ -28,6 +28,7 @@ public class DataSourceConfig
     public DateTime? LastScanAt { get; set; }
     public bool ScanViews { get; set; }
     public bool ScanProcedures { get; set; }
+    public string? Group { get; set; }
     public string? CustomFilters { get; set; }
     public Dictionary<string, string>? CustomQueries { get; set; }
 }

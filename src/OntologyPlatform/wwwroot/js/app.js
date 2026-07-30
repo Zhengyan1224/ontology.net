@@ -1,6 +1,14 @@
+// ── PathBase (auto-detect from URL) ──
+const PATH_BASE = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/$/, '');
+
 // ── SPA Router ──
 const $ = (s, p = document) => (p ?? document).querySelector(s);
 const $$ = (s, p) => Array.from((p ?? document).querySelectorAll(s));
+
+function closeModal(id) {
+    const el = document.getElementById(id);
+    if (el) el.remove();
+}
 
 function navigate(page) {
     $$('.nav-link').forEach(l => l.classList.remove('active'));
@@ -27,12 +35,44 @@ function toast(msg, type = 'info') {
     setTimeout(() => el.remove(), 3500);
 }
 
+// ── Auth ──
+function getToken() { return localStorage.getItem('jwt_token'); }
+
+function setToken(t) {
+    if (t) localStorage.setItem('jwt_token', t); else localStorage.removeItem('jwt_token');
+    updateAuthUI();
+}
+
+function isLoggedIn() { return !!getToken(); }
+
+function updateAuthUI() {
+    const btn = $('#auth-btn');
+    if (!btn) return;
+    btn.textContent = isLoggedIn() ? 'Logout' : 'Login';
+}
+
+async function doLogin(username, password) {
+    const data = await fetch(PATH_BASE + '/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password })
+    }).then(r => { if (!r.ok) throw new Error('Login failed'); return r.json(); });
+    setToken(data.token);
+    toast('Logged in', 'success');
+    renderPage(location.hash.slice(1) || 'dashboard');
+}
+
 // ── API helpers ──
 async function api(url, opts = {}) {
-    const res = await fetch(url, {
-        headers: { 'Content-Type': 'application/json', ...opts.headers },
-        ...opts
-    });
+    const token = getToken();
+    const headers = { 'Content-Type': 'application/json', ...opts.headers };
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    const res = await fetch(PATH_BASE + url, { headers, ...opts });
+    if (res.status === 401) {
+        setToken(null);
+        showLoginModal();
+        throw new Error('Unauthorized');
+    }
     if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw new Error(`${res.status}${text ? ': ' + text : ''}`);
@@ -48,6 +88,44 @@ function showLoading(container) {
 async function apiGet(url) { return api(url); }
 async function apiPost(url, body) { return api(url, { method: 'POST', body: JSON.stringify(body) }); }
 async function apiDelete(url) { return api(url, { method: 'DELETE' }); }
+
+function showLoginModal() {
+    const overlay = document.createElement('div');
+    overlay.id = 'login-overlay';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:9999';
+    overlay.innerHTML = `
+        <div class="card" style="width:360px;padding:2rem">
+            <h2 style="margin:0 0 1rem">Login</h2>
+            <div class="form-group"><label>Username</label><input type="text" id="login-user" value="admin"></div>
+            <div class="form-group"><label>Password</label><input type="password" id="login-pass" value="admin123"></div>
+            <button class="btn btn-primary" onclick="submitLogin()">Login</button>
+        </div>
+    `;
+    document.body.appendChild(overlay);
+    document.getElementById('login-user')?.focus();
+}
+
+window.submitLogin = async function() {
+    const u = document.getElementById('login-user')?.value?.trim();
+    const p = document.getElementById('login-pass')?.value?.trim();
+    if (!u || !p) return;
+    try {
+        await doLogin(u, p);
+        document.getElementById('login-overlay')?.remove();
+    } catch (e) {
+        toast('Login failed: ' + e.message, 'error');
+    }
+};
+
+window.toggleAuth = function() {
+    if (isLoggedIn()) {
+        setToken(null);
+        toast('Logged out', 'info');
+        renderPage(location.hash.slice(1) || 'dashboard');
+    } else {
+        showLoginModal();
+    }
+};
 
 // ── Render ──
 function renderPage(page) {
@@ -111,28 +189,142 @@ async function renderEntities(el) {
     el.innerHTML = `
         <div class="page-header"><h1>Entity Types</h1></div>
         <div class="card">
-            <div class="form-group">
-                <label>Search</label>
-                <input type="text" id="entity-search" placeholder="Search entity types..." oninput="filterEntities(this.value)">
+            <div class="form-row" style="display:flex;gap:1rem">
+                <div class="form-group" style="flex:1">
+                    <label>Search</label>
+                    <input type="text" id="entity-search" placeholder="Search entity types..." oninput="filterEntities(this.value)">
+                </div>
+                <div class="form-group" style="width:220px">
+                    <label>Group</label>
+                    <select id="entity-group-filter" onchange="filterByGroup()">
+                        <option value="">All groups</option>
+                    </select>
+                </div>
             </div>
         </div>
         <div id="entity-list"></div>
+        <div id="relationship-list"></div>
     `;
+    const groups = await apiGet('/api/datasources/groups').catch(() => []);
+    const sel = $('#entity-group-filter');
+    groups.forEach(g => {
+        const opt = document.createElement('option');
+        opt.value = g; opt.textContent = g;
+        sel.appendChild(opt);
+    });
     await loadEntities();
+    await loadRelationships();
 }
+
+async function loadRelationships() {
+    const list = $('#relationship-list');
+    try {
+        const rels = await apiGet('/api/relationships');
+        if (!rels || rels.length === 0) { list.innerHTML = ''; return; }
+        list.innerHTML = `
+            <div class="card">
+                <div class="card-header">Relationships <button class="btn btn-sm" onclick="showRelationshipForm()" style="float:right">+ New</button></div>
+                <table><thead><tr><th>Name</th><th>Source → Target</th><th>Group</th><th></th></tr></thead><tbody>
+                    ${rels.map(r => `<tr>
+                        <td><strong>${esc(r.name)}</strong></td>
+                        <td>${esc(r.source_entity_type)} → ${esc(r.target_entity_type)}</td>
+                        <td class="text-sm">${r.data_group ? esc(r.data_group) : '<span class="text-muted">—</span>'}</td>
+                        <td>
+                            <button class="btn btn-sm" onclick="showRelationshipForm('${esc(r.name)}')">Edit</button>
+                            <button class="btn btn-sm btn-danger" onclick="deleteRelationship('${esc(r.name)}')">Delete</button>
+                        </td>
+                    </tr>`).join('')}
+                </tbody></table>
+            </div>
+        `;
+    } catch (e) {
+        list.innerHTML = '';
+    }
+}
+
+window.showRelationshipForm = async function(name) {
+    const existing = document.getElementById('rel-form');
+    if (existing) existing.remove();
+    let rel = { name: '', description: '', source_entity_type: '', target_entity_type: '', source_label: '', target_label: '' };
+    if (name) {
+        try { rel = await apiGet(`/api/relationships/${encodeURIComponent(name)}`); } catch (e) { toast('Error loading relationship', 'error'); return; }
+    }
+    const entities = await apiGet('/api/entity-types').catch(() => []);
+    const entityOpts = entities.map(e => `<option value="${esc(e.name)}"${rel.source_entity_type === e.name ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
+    const targetOpts = entities.map(e => `<option value="${esc(e.name)}"${rel.target_entity_type === e.name ? ' selected' : ''}>${esc(e.name)}</option>`).join('');
+    const html = `
+        <div class="modal-overlay" id="rel-form">
+            <div class="modal">
+                <h3>${name ? 'Edit' : 'New'} Relationship</h3>
+                <div class="form-group"><label>Name</label><input id="rel-name" value="${esc(rel.name)}" ${name ? 'readonly' : ''}></div>
+                <div class="form-group"><label>Description</label><textarea id="rel-desc" rows="2">${esc(rel.description || '')}</textarea></div>
+                <div class="form-group"><label>Source Entity</label><select id="rel-source">${entityOpts}</select></div>
+                <div class="form-group"><label>Target Entity</label><select id="rel-target">${targetOpts}</select></div>
+                <div class="form-group"><label>Source Label</label><input id="rel-source-label" value="${esc(rel.source_label || '')}"></div>
+                <div class="form-group"><label>Target Label</label><input id="rel-target-label" value="${esc(rel.target_label || '')}"></div>
+                <div class="flex gap-1 mt-1">
+                    <button class="btn btn-primary" onclick="saveRelationship('${esc(rel.name)}')">Save</button>
+                    <button class="btn" onclick="closeModal('rel-form')">Cancel</button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', html);
+};
+
+window.saveRelationship = async function(name) {
+    const data = {
+        name: $('#rel-name').value,
+        description: $('#rel-desc').value,
+        source_entity_type: $('#rel-source').value,
+        target_entity_type: $('#rel-target').value,
+        source_label: $('#rel-source-label').value || null,
+        target_label: $('#rel-target-label').value || null
+    };
+    try {
+        if (name) {
+            await api(`/api/relationships/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(data) });
+        } else {
+            await api('/api/relationships', { method: 'POST', body: JSON.stringify(data) });
+        }
+        toast('Relationship saved', 'success');
+        closeModal('rel-form');
+        await loadRelationships();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
+
+window.deleteRelationship = async function(name) {
+    if (!confirm(`Delete relationship "${name}"?`)) return;
+    try {
+        await api(`/api/relationships/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        toast('Relationship deleted', 'success');
+        await loadRelationships();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
+
+let _allEntities = [];
+let _currentGroup = '';
+
+window.filterByGroup = function() {
+    _currentGroup = $('#entity-group-filter').value;
+    loadEntities();
+};
 
 async function loadEntities() {
     const list = $('#entity-list');
     showLoading(list);
     try {
-        const ents = await apiGet('/api/entities');
+        const url = _currentGroup ? `/api/entity-types?group=${encodeURIComponent(_currentGroup)}` : '/api/entity-types';
+        const ents = await apiGet(url);
         renderEntityTable(ents);
     } catch (e) {
         list.innerHTML = `<div class="card"><div class="text-sm text-muted">Error loading entities: ${e.message}</div></div>`;
     }
 }
-
-let _allEntities = [];
 
 function renderEntityTable(entities) {
     _allEntities = entities;
@@ -143,14 +335,19 @@ function renderEntityTable(entities) {
     }
     list.innerHTML = `
         <table><thead><tr>
-            <th>Name</th><th>Description</th><th>Attributes</th><th>Rules</th><th></th>
+            <th>Name</th><th>Description</th><th>Group</th><th>Attributes</th><th>Rules</th><th></th>
         </tr></thead><tbody>
             ${entities.map(e => `<tr>
                 <td><strong>${esc(e.name)}</strong></td>
                 <td class="text-muted">${esc(e.description || '')}</td>
+                <td class="text-sm">${e.data_group ? esc(e.data_group) : '<span class="text-muted">—</span>'}</td>
                 <td>${(e.attributes || []).length}</td>
                 <td>${(e.rules || []).length}</td>
-                <td><button class="btn btn-primary btn-sm" onclick="showEntity('${esc(e.name)}')">View</button></td>
+                <td>
+                    <button class="btn btn-primary btn-sm" onclick="showEntity('${esc(e.name)}')">View</button>
+                    <button class="btn btn-sm" onclick="showEntityForm('${esc(e.name)}')">Edit</button>
+                    <button class="btn btn-sm btn-danger" onclick="deleteEntity('${esc(e.name)}')">Delete</button>
+                </td>
             </tr>`).join('')}
         </tbody></table>
     `;
@@ -168,7 +365,7 @@ async function showEntity(name) {
     const el = $('#page-content');
     showLoading(el);
     try {
-        const e = await apiGet(`/api/entities/${encodeURIComponent(name)}`);
+        const e = await apiGet(`/api/entity-types/${encodeURIComponent(name)}`);
         el.innerHTML = `
             <div class="page-header">
                 <h1>${esc(e.name)}</h1>
@@ -202,6 +399,95 @@ async function showEntity(name) {
         el.innerHTML = `<div class="card"><div class="text-sm text-muted">Error: ${err.message}</div></div>`;
     }
 }
+
+window.showEntityForm = async function(name) {
+    const existing = document.getElementById('entity-form');
+    if (existing) existing.remove();
+    let entity = { name: '', description: '', domain: '', parent_entity_type: '', attributes: [] };
+    if (name) {
+        try { entity = await apiGet(`/api/entity-types/${encodeURIComponent(name)}`); } catch (e) { toast('Error loading entity', 'error'); return; }
+    }
+    const attrsHtml = (entity.attributes || []).map((a, i) => `
+        <div class="form-row" style="display:flex;gap:.5rem;margin-bottom:.3rem;align-items:center">
+            <input class="attr-name" value="${esc(a.name)}" placeholder="Name" style="flex:2;width:auto;min-width:120px">
+            <select class="attr-type" style="width:auto"><option value="string"${a.data_type === 'string' ? ' selected' : ''}>string</option><option value="integer"${a.data_type === 'integer' ? ' selected' : ''}>integer</option><option value="boolean"${a.data_type === 'boolean' ? ' selected' : ''}>boolean</option><option value="float"${a.data_type === 'float' ? ' selected' : ''}>float</option><option value="date"${a.data_type === 'date' ? ' selected' : ''}>date</option><option value="text"${a.data_type === 'text' ? ' selected' : ''}>text</option></select>
+            <label style="display:flex;align-items:center;gap:.2rem;white-space:nowrap;font-size:.8rem;margin:0"><input type="checkbox" class="attr-req" ${a.required ? 'checked' : ''} style="width:auto">Req</label>
+            <button class="btn btn-sm btn-danger" onclick="this.parentElement.remove()" style="width:auto">×</button>
+        </div>`).join('');
+    const html = `
+        <div class="modal-overlay" id="entity-form">
+            <div class="modal">
+                <h3>${name ? 'Edit' : 'New'} Entity Type</h3>
+                <div class="form-group"><label>Name</label><input id="ef-name" value="${esc(entity.name)}" ${name ? 'readonly' : ''}></div>
+                <div class="form-group"><label>Description</label><textarea id="ef-desc" rows="2">${esc(entity.description || '')}</textarea></div>
+                <div class="form-group"><label>Domain</label><input id="ef-domain" value="${esc(entity.domain || '')}"></div>
+                <div class="form-group"><label>Parent Entity Type</label><input id="ef-parent" value="${esc(entity.parent_entity_type || '')}"></div>
+                <div class="form-group">
+                    <label>Attributes</label>
+                    <div id="ef-attrs">${attrsHtml}</div>
+                    <button class="btn btn-sm" onclick="addEntityAttr()" style="margin-top:.3rem">+ Add Attribute</button>
+                </div>
+                <div class="flex gap-1 mt-1">
+                    <button class="btn btn-primary" onclick="saveEntity('${esc(entity.name)}')">Save</button>
+                    <button class="btn" onclick="closeModal('entity-form')">Cancel</button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', html);
+};
+
+window.addEntityAttr = function() {
+    const div = document.createElement('div');
+    div.className = 'form-row';
+    div.style.cssText = 'display:flex;gap:.5rem;margin-bottom:.3rem;align-items:center';
+    div.innerHTML = `
+        <input class="attr-name" placeholder="Name" style="flex:2;width:auto;min-width:120px">
+        <select class="attr-type" style="width:auto"><option value="string">string</option><option value="integer">integer</option><option value="boolean">boolean</option><option value="float">float</option><option value="date">date</option><option value="text">text</option></select>
+        <label style="display:flex;align-items:center;gap:.2rem;white-space:nowrap;font-size:.8rem;margin:0"><input type="checkbox" class="attr-req" style="width:auto">Req</label>
+        <button class="btn btn-sm btn-danger" onclick="this.parentElement.remove()" style="width:auto">×</button>
+    `;
+    document.getElementById('ef-attrs').appendChild(div);
+};
+
+window.saveEntity = async function(name) {
+    const attrEls = document.querySelectorAll('#ef-attrs .form-row');
+    const attributes = Array.from(attrEls).map(row => ({
+        name: row.querySelector('.attr-name').value,
+        data_type: row.querySelector('.attr-type').value,
+        required: row.querySelector('.attr-req').checked
+    })).filter(a => a.name);
+    const data = {
+        name: document.getElementById('ef-name').value,
+        description: document.getElementById('ef-desc').value,
+        domain: document.getElementById('ef-domain').value || null,
+        parent_entity_type: document.getElementById('ef-parent').value || null,
+        attributes
+    };
+    try {
+        if (name) {
+            await api(`/api/entity-types/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(data) });
+        } else {
+            await api('/api/entity-types', { method: 'POST', body: JSON.stringify(data) });
+        }
+        toast('Entity saved', 'success');
+        closeModal('entity-form');
+        await loadEntities();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
+
+window.deleteEntity = async function(name) {
+    if (!confirm(`Delete entity type "${name}"? This will soft-delete it.`)) return;
+    try {
+        await api(`/api/entity-types/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        toast('Entity deleted', 'success');
+        await loadEntities();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
 
 window.navigate = navigate;
 
@@ -347,6 +633,8 @@ function renderReasonResult(data, container) {
 // ════════════════════════════════════════════
 // Datasources
 // ════════════════════════════════════════════
+let _allDataSources = [];
+
 async function renderDatasources(el) {
     el.innerHTML = `
         <div class="page-header">
@@ -363,22 +651,24 @@ async function loadDatasources() {
     const list = $('#ds-list');
     showLoading(list);
     try {
-        const sources = await apiGet('/api/datasources');
-        if (!sources || sources.length === 0) {
+        _allDataSources = await apiGet('/api/datasources');
+        if (!_allDataSources || _allDataSources.length === 0) {
             list.innerHTML = '<div class="card"><div class="text-sm text-muted">No datasources configured.</div></div>';
             return;
         }
         list.innerHTML = `
             <table><thead><tr>
-                <th>Name</th><th>Provider</th><th>Last Scan</th><th>Status</th><th></th>
+                <th>Name</th><th>Provider</th><th>Group</th><th>Last Scan</th><th>Status</th><th></th>
             </tr></thead><tbody>
-                ${sources.map(s => `<tr>
+                ${_allDataSources.map(s => `<tr>
                     <td><strong>${esc(s.name)}</strong></td>
                     <td><span class="badge badge-ok">${esc(s.provider)}</span></td>
-                    <td class="text-sm text-muted">${s.lastScanAt ? new Date(s.lastScanAt).toLocaleString() : 'Never'}</td>
-                    <td>${s.enabled !== false ? '<span class="badge badge-ok">Enabled</span>' : '<span class="badge badge-warn">Disabled</span>'}</td>
+                    <td class="text-sm">${s.group ? esc(s.group) : '<span class="text-muted">—</span>'}</td>
+                    <td class="text-sm text-muted">${s.last_scan_at ? new Date(s.last_scan_at).toLocaleString() : 'Never'}</td>
+                    <td><span class="badge badge-ok">Enabled</span></td>
                     <td>
                         <button class="btn btn-primary btn-sm" onclick="scanDatasource('${s.id}')">Scan</button>
+                        <button class="btn btn-sm" onclick="editDatasource('${s.id}')">Edit</button>
                         <button class="btn btn-danger btn-sm" onclick="deleteDatasource('${s.id}')">Delete</button>
                     </td>
                 </tr>`).join('')}
@@ -389,43 +679,167 @@ async function loadDatasources() {
     }
 }
 
-window.showAddDatasource = function() {
-    const list = $('#ds-list');
-    list.insertAdjacentHTML('beforebegin', `
-        <div class="card" id="ds-form">
-            <div class="card-header">New Datasource</div>
-            <div class="form-group">
-                <label>Name</label>
-                <input type="text" id="ds-name" placeholder="My Database">
-            </div>
-            <div class="form-group">
-                <label>Provider</label>
-                <select id="ds-provider">
-                    <option value="postgres">PostgreSQL</option>
-                    <option value="mysql">MySQL</option>
-                    <option value="sqlserver">SQL Server</option>
-                    <option value="oracle">Oracle</option>
-                    <option value="mongodb">MongoDB</option>
-                </select>
-            </div>
-            <div class="form-group">
-                <label>Connection String</label>
-                <input type="text" id="ds-conn" placeholder="Host=...;Database=...">
-            </div>
-            <button class="btn btn-primary" onclick="submitDatasource()">Save</button>
-            <button class="btn btn-sm" onclick="document.getElementById('ds-form').remove()">Cancel</button>
-        </div>
-    `);
+window.editDatasource = async function(id) {
+    try {
+        const source = await apiGet(`/api/datasources/${id}`);
+        console.log('editDatasource source:', JSON.stringify(source));
+        showAddDatasource(source, id);
+    } catch (e) {
+        console.log('editDatasource fetch failed:', e.message);
+        const cached = _allDataSources.find(s => s.id === id);
+        if (cached) { console.log('editDatasource using cached:', JSON.stringify(cached)); showAddDatasource(cached, id); return; }
+        toast('Failed to load datasource: ' + e.message, 'error');
+    }
 };
 
-window.submitDatasource = async function() {
+window.showAddDatasource = function(existing) {
+    const list = $('#ds-list');
+    const isEdit = !!existing;
+    const e = existing || {};
+
+    // remove existing form if any
+    const old = document.getElementById('ds-form');
+    if (old) old.remove();
+
+    function field(tag, id, label, placeholder, extra) {
+        const g = document.createElement('div');
+        g.className = 'form-group';
+        const lb = document.createElement('label');
+        lb.innerHTML = label;
+        g.appendChild(lb);
+        const el = document.createElement(tag);
+        el.id = id;
+        if (placeholder) el.placeholder = placeholder;
+        if (extra) Object.assign(el, extra);
+        g.appendChild(el);
+        return g;
+    }
+    function checkbox(id, label, checked) {
+        const lb = document.createElement('label');
+        lb.className = 'form-group';
+        lb.style.cssText = 'flex-direction:row;align-items:center;gap:.5rem';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.id = id;
+        if (checked) cb.checked = true;
+        lb.appendChild(cb);
+        lb.appendChild(document.createTextNode(label));
+        return lb;
+    }
+    function fieldset(legend, children) {
+        const fs = document.createElement('fieldset');
+        fs.style.cssText = 'border:1px solid #2a2d3a;border-radius:4px;padding:1rem;margin-bottom:1rem';
+        const lg = document.createElement('legend');
+        lg.style.cssText = 'padding:0 .5rem;font-weight:600';
+        lg.textContent = legend;
+        fs.appendChild(lg);
+        children.forEach(c => fs.appendChild(c));
+        return fs;
+    }
+
+    const form = document.createElement('div');
+    form.className = 'card';
+    form.id = 'ds-form';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'card-header';
+    hdr.textContent = isEdit ? 'Edit Datasource' : 'New Datasource';
+    form.appendChild(hdr);
+
+    // Basic
+    const nameField = field('input', 'ds-name', 'Name', 'My Database');
+    if (isEdit) nameField.querySelector('input').value = e.name || '';
+
+    const provField = field('select', 'ds-provider', 'Provider');
+    const sel = provField.querySelector('select');
+    ['postgres','mysql','sqlserver','oracle','mongodb','sqlite'].forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p; opt.textContent = {postgres:'PostgreSQL',mysql:'MySQL',sqlserver:'SQL Server',oracle:'Oracle',mongodb:'MongoDB',sqlite:'SQLite'}[p];
+        if (isEdit && p === e.provider) opt.selected = true;
+        sel.appendChild(opt);
+    });
+
+    const connField = field('input', 'ds-conn', 'Connection String', 'Host=...;Database=');
+    if (isEdit) connField.querySelector('input').value = e.connection_string || '';
+
+    const grpField = field('input', 'ds-group', 'Group', 'e.g. ecommerce, hr');
+    if (isEdit) grpField.querySelector('input').value = e.group || '';
+
+    form.appendChild(fieldset('Basic', [nameField, provField, connField, grpField]));
+
+    // Schema Filtering
+    const schemaField = field('input', 'ds-schema', 'Schema', 'public');
+    if (isEdit) schemaField.querySelector('input').value = e.schema || '';
+
+    const incField = field('input', 'ds-include', 'Include Tables', 'users, orders');
+    if (isEdit) incField.querySelector('input').value = (e.include_tables || []).join(', ');
+
+    const excField = field('input', 'ds-exclude', 'Exclude Tables', 'temp_*, log_*');
+    if (isEdit) excField.querySelector('input').value = (e.exclude_tables || []).join(', ');
+
+    form.appendChild(fieldset('Schema Filtering', [schemaField, incField, excField]));
+
+    // Scan Options
+    form.appendChild(fieldset('Scan Options', [
+        checkbox('ds-views', 'Scan Views', isEdit && e.scan_views),
+        checkbox('ds-procedures', 'Scan Procedures', isEdit && e.scan_procedures),
+        checkbox('ds-drift', 'Drift Scan Enabled', isEdit ? e.drift_scan_enabled !== false : true)
+    ]));
+
+    // Advanced
+    const filtField = field('input', 'ds-filters', 'Custom Filters', 'deleted_at IS NULL');
+    if (isEdit) filtField.querySelector('input').value = e.custom_filters || '';
+
+    const qField = field('textarea', 'ds-queries', 'Custom Queries');
+    if (isEdit) qField.querySelector('textarea').value = e.custom_queries ? JSON.stringify(e.custom_queries, null, 2) : '';
+
+    form.appendChild(fieldset('Advanced', [filtField, qField]));
+
+    // Buttons
+    const btnRow = document.createElement('div');
+    btnRow.style.cssText = 'display:flex;gap:.5rem';
+
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'btn btn-primary';
+    saveBtn.textContent = 'Save';
+    saveBtn.onclick = () => submitDatasource(isEdit ? e.id : '');
+    btnRow.appendChild(saveBtn);
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.className = 'btn btn-sm';
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.onclick = () => form.remove();
+    btnRow.appendChild(cancelBtn);
+
+    form.appendChild(btnRow);
+
+    list.parentNode.insertBefore(form, list);
+};
+
+window.submitDatasource = async function(id) {
     const name = $('#ds-name').value.trim();
     const provider = $('#ds-provider').value;
     const conn = $('#ds-conn').value.trim();
+    const group = $('#ds-group').value.trim() || null;
+    const schema = $('#ds-schema').value.trim() || null;
+    const includeTables = $('#ds-include').value.split(',').map(s => s.trim()).filter(Boolean);
+    const excludeTables = $('#ds-exclude').value.split(',').map(s => s.trim()).filter(Boolean);
+    const scanViews = $('#ds-views').checked;
+    const scanProcedures = $('#ds-procedures').checked;
+    const driftScanEnabled = $('#ds-drift').checked;
+    const customFilters = $('#ds-filters').value.trim() || null;
+    let customQueries = null;
+    try {
+        const q = $('#ds-queries').value.trim();
+        if (q) customQueries = JSON.parse(q);
+    } catch { toast('Custom Queries must be valid JSON', 'error'); return; }
     if (!name || !conn) { toast('Name and connection string required', 'error'); return; }
     try {
-        await apiPost('/api/datasources', { name, provider, connectionString: conn });
-        toast('Datasource created', 'success');
+        const body = { name, provider, connection_string: conn, group, schema, include_tables: includeTables.length ? includeTables : null, exclude_tables: excludeTables.length ? excludeTables : null, scan_views: scanViews, scan_procedures: scanProcedures, drift_scan_enabled: driftScanEnabled, custom_filters: customFilters, custom_queries: customQueries };
+        if (id) body.id = id;
+        const method = id ? 'PUT' : 'POST';
+        await api(id ? `/api/datasources/${id}` : '/api/datasources', { method, body: JSON.stringify(body) });
+        toast(id ? 'Datasource updated' : 'Datasource created', 'success');
         $('#ds-form').remove();
         await loadDatasources();
     } catch (e) {
@@ -442,13 +856,57 @@ window.scanDatasource = async function(id) {
             <div class="card">
                 <div class="card-header">Scan Results</div>
                 <div class="text-sm">Tables: ${data.scannedTables || 0} | Views: ${data.scannedViews || 0} | Procedures: ${data.scannedProcedures || 0}</div>
-                <div class="text-sm text-muted mt-1">Entities suggested: ${(data.entities || []).length}</div>
+                <div class="mt-1"><button class="btn btn-primary" onclick="suggestDatasource('${id}')">Suggest Entities</button></div>
                 <div class="json-display mt-1">${esc(JSON.stringify(data, null, 2))}</div>
             </div>
         `;
         toast('Scan complete', 'success');
     } catch (e) {
         result.innerHTML = `<div class="card"><div class="text-sm text-muted">Scan error: ${e.message}</div></div>`;
+    }
+};
+
+window.suggestDatasource = async function(id) {
+    const result = $('#ds-scan-result');
+    result.innerHTML = '<div class="loading"><div class="spinner"></div>Suggesting entities via LLM...</div>';
+    try {
+        const data = await apiPost(`/api/datasources/${id}/suggest`);
+        result.innerHTML = `
+            <div class="card">
+                <div class="card-header">Suggestions from LLM</div>
+                <div class="text-sm">Entities: ${(data.entities || []).length} | Relationships: ${(data.relationships || []).length}</div>
+                <div class="mt-1 flex gap-1">
+                    <button class="btn btn-primary" onclick="applySuggest('${id}', 'append')">Apply (Append)</button>
+                    <button class="btn btn-danger" onclick="applySuggest('${id}', 'replace')">Apply (Replace Group)</button>
+                </div>
+                <div class="json-display mt-1">${esc(JSON.stringify(data, null, 2))}</div>
+            </div>
+        `;
+        toast('Suggestions ready', 'success');
+    } catch (e) {
+        result.innerHTML = `<div class="card"><div class="text-sm text-muted">Suggest error: ${e.message}</div></div>`;
+    }
+};
+
+window.applySuggest = async function(id, mode) {
+    const msg = mode === 'replace'
+        ? 'Replace mode: all existing entities and relationships with this data group will be deleted before applying. Continue?'
+        : 'Apply these suggestions to the ontology? This will create new entity types and relationships.';
+    if (!confirm(msg)) return;
+    const result = $('#ds-scan-result');
+    result.innerHTML = '<div class="loading"><div class="spinner"></div>Applying...</div>';
+    try {
+        const data = await apiPost(`/api/datasources/${id}/suggest/apply${mode === 'replace' ? '?mode=replace' : ''}`);
+        result.innerHTML = `
+            <div class="card">
+                <div class="card-header">Applied to Ontology</div>
+                <div class="text-sm">${(data.applied || []).length} items created</div>
+                <div class="json-display mt-1">${esc(JSON.stringify(data, null, 2))}</div>
+            </div>
+        `;
+        toast('Applied successfully', 'success');
+    } catch (e) {
+        result.innerHTML = `<div class="card"><div class="text-sm text-muted">Apply error: ${e.message}</div></div>`;
     }
 };
 
@@ -466,11 +924,28 @@ window.deleteDatasource = async function(id) {
 // ════════════════════════════════════════════
 // Graph Viz
 // ════════════════════════════════════════════
+let _graphGroup = '';
+
 async function renderGraph(el) {
     el.innerHTML = `
         <div class="page-header"><h1>Ontology Graph</h1></div>
+        <div class="card">
+            <div class="form-group" style="width:220px">
+                <label>Group</label>
+                <select id="graph-group-filter" onchange="_graphGroup=this.value;drawGraph()">
+                    <option value="">All groups</option>
+                </select>
+            </div>
+        </div>
         <canvas id="graph-canvas"></canvas>
     `;
+    const groups = await apiGet('/api/datasources/groups').catch(() => []);
+    const sel = $('#graph-group-filter');
+    groups.forEach(g => {
+        const opt = document.createElement('option');
+        opt.value = g; opt.textContent = g;
+        sel.appendChild(opt);
+    });
     await drawGraph();
 }
 
@@ -482,66 +957,37 @@ async function drawGraph() {
     canvas.width = canvas.clientWidth || 800;
     canvas.height = 600;
 
-    try {
-        const [entities, relationships] = await Promise.all([
-            apiGet('/api/entities').catch(() => []),
-            apiGet('/api/relationships').catch(() => [])
-        ]);
-        if (!entities || entities.length === 0) {
-            ctx.fillStyle = '#8b8fa3';
-            ctx.font = '14px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText('No entities found', canvas.width / 2, canvas.height / 2);
-            return;
-        }
+    // ---- transform state ----
+    let offsetX = 0, offsetY = 0, scale = 1;
+    let nodes = [], edges = [];
+    let dragNode = null, panning = false, dragStartX, dragStartY, dragOrigX, dragOrigY;
+    let hoveredNode = null;
 
-        // simple force-directed layout
-        const nodes = entities.map((e, i) => ({
-            id: e.name, label: e.name,
-            x: 100 + Math.random() * (canvas.width - 200),
-            y: 100 + Math.random() * (canvas.height - 200),
-            radius: 25 + Math.min(15, (e.attributes || []).length * 3)
-        }));
-        const edges = (relationships || []).map(r => ({
-            from: r.sourceEntityType || r.sourceType,
-            to: r.targetEntityType || r.targetType,
-            label: r.name
-        }));
+    function screenToCanvas(sx, sy) {
+        return {
+            x: (sx - canvas.width / 2 - offsetX) / scale + canvas.width / 2,
+            y: (sy - canvas.height / 2 - offsetY) / scale + canvas.height / 2
+        };
+    }
 
-        // simple iteration for layout
-        for (let iter = 0; iter < 80; iter++) {
-            for (const n of nodes) {
-                // repulsion
-                for (const other of nodes) {
-                    if (other === n) continue;
-                    const dx = n.x - other.x, dy = n.y - other.y;
-                    const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-                    const force = 5000 / (dist * dist);
-                    n.x += (dx / dist) * force;
-                    n.y += (dy / dist) * force;
-                }
-                // attraction along edges
-                for (const e of edges) {
-                    if (e.from !== n.id && e.to !== n.id) continue;
-                    const target = nodes.find(no => no.id === (e.from === n.id ? e.to : e.from));
-                    if (!target) continue;
-                    const dx = target.x - n.x, dy = target.y - n.y;
-                    const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
-                    n.x += (dx / dist) * 0.05;
-                    n.y += (dy / dist) * 0.05;
-                }
-            }
-            // center gravity
-            for (const n of nodes) {
-                n.x += (canvas.width / 2 - n.x) * 0.005;
-                n.y += (canvas.height / 2 - n.y) * 0.005;
-            }
-        }
+    function findNode(sx, sy) {
+        const p = screenToCanvas(sx, sy);
+        return nodes.find(n => Math.sqrt((n.x - p.x) ** 2 + (n.y - p.y) ** 2) < n.radius * 1.5) || null;
+    }
 
-        // draw edges
+    function redraw() {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.save();
+        ctx.translate(offsetX + canvas.width / 2, offsetY + canvas.height / 2);
+        ctx.scale(scale, scale);
+        ctx.translate(-canvas.width / 2, -canvas.height / 2);
+
+        // edges
         ctx.strokeStyle = '#2a2d3a';
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = 1.5 / scale;
+        ctx.font = `${Math.max(8, 11 / scale)}px sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
         for (const e of edges) {
             const from = nodes.find(n => n.id === e.from);
             const to = nodes.find(n => n.id === e.to);
@@ -550,52 +996,166 @@ async function drawGraph() {
             ctx.moveTo(from.x, from.y);
             ctx.lineTo(to.x, to.y);
             ctx.stroke();
-            // label midpoint
             const mx = (from.x + to.x) / 2, my = (from.y + to.y) / 2;
             ctx.fillStyle = '#8b8fa3';
-            ctx.font = '11px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.fillText(e.label, mx, my - 6);
+            ctx.fillText(e.label, mx, my - 4 / scale);
         }
 
-        // draw nodes
+        // nodes
         for (const n of nodes) {
             ctx.beginPath();
             ctx.arc(n.x, n.y, n.radius, 0, Math.PI * 2);
-            ctx.fillStyle = 'rgba(99,102,241,.15)';
+            ctx.fillStyle = n === dragNode ? 'rgba(99,102,241,.35)' : 'rgba(99,102,241,.15)';
             ctx.fill();
-            ctx.strokeStyle = '#6366f1';
-            ctx.lineWidth = 2;
+            ctx.strokeStyle = n === dragNode ? '#818cf8' : '#6366f1';
+            ctx.lineWidth = n === dragNode ? 3 / scale : 2 / scale;
             ctx.stroke();
             ctx.fillStyle = '#e1e4ed';
-            ctx.font = '12px sans-serif';
+            ctx.font = `${Math.max(8, 12 / scale)}px sans-serif`;
             ctx.textAlign = 'center';
-            ctx.fillText(n.label, n.x, n.y + 4);
+            ctx.textBaseline = 'middle';
+            ctx.fillText(n.label, n.x, n.y);
         }
 
-        // tooltip on hover
-        let hoveredNode = null;
-        canvas.onmousemove = function(ev) {
-            const r = canvas.getBoundingClientRect();
-            const mx2 = ev.clientX - r.left, my2 = ev.clientY - r.top;
-            const found = nodes.find(n => Math.sqrt((n.x - mx2) ** 2 + (n.y - my2) ** 2) < n.radius);
-            if (found) {
-                if (hoveredNode !== found) {
-                    hoveredNode = found;
-                    canvas.title = found.label;
-                }
-                canvas.style.cursor = 'pointer';
-            } else {
-                hoveredNode = null;
-                canvas.style.cursor = 'default';
-            }
-        };
-    } catch (e) {
-        ctx.fillStyle = '#ef4444';
-        ctx.font = '14px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(`Error: ${e.message}`, canvas.width / 2, canvas.height / 2);
+        ctx.restore();
     }
+
+    async function loadGraph() {
+        try {
+            const eg = _graphGroup ? `?group=${encodeURIComponent(_graphGroup)}` : '';
+            const rg = _graphGroup ? `?group=${encodeURIComponent(_graphGroup)}` : '';
+            const [entities, relationships] = await Promise.all([
+                apiGet(`/api/entity-types${eg}`).catch(() => []),
+                apiGet(`/api/relationships${rg}`).catch(() => [])
+            ]);
+            if (!entities || entities.length === 0) {
+                ctx.fillStyle = '#8b8fa3';
+                ctx.font = '14px sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                ctx.fillText('No entities found', canvas.width / 2, canvas.height / 2);
+                return;
+            }
+
+            nodes = entities.map((e, i) => ({
+                id: e.name, label: e.name,
+                x: 100 + Math.random() * (canvas.width - 200),
+                y: 100 + Math.random() * (canvas.height - 200),
+                radius: 25 + Math.min(15, (e.attributes || []).length * 3)
+            }));
+            edges = (relationships || []).map(r => ({
+                from: r.source_entity_type,
+                to: r.target_entity_type,
+                label: r.name
+            }));
+
+            // force-directed layout
+            for (let iter = 0; iter < 80; iter++) {
+                for (const n of nodes) {
+                    for (const other of nodes) {
+                        if (other === n) continue;
+                        const dx = n.x - other.x, dy = n.y - other.y;
+                        const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+                        const force = 5000 / (dist * dist);
+                        n.x += (dx / dist) * force;
+                        n.y += (dy / dist) * force;
+                    }
+                    for (const e of edges) {
+                        if (e.from !== n.id && e.to !== n.id) continue;
+                        const target = nodes.find(no => no.id === (e.from === n.id ? e.to : e.from));
+                        if (!target) continue;
+                        const dx = target.x - n.x, dy = target.y - n.y;
+                        const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+                        n.x += (dx / dist) * 0.05;
+                        n.y += (dy / dist) * 0.05;
+                    }
+                }
+                for (const n of nodes) {
+                    n.x += (canvas.width / 2 - n.x) * 0.005;
+                    n.y += (canvas.height / 2 - n.y) * 0.005;
+                }
+            }
+
+            offsetX = 0; offsetY = 0; scale = 1;
+            redraw();
+        } catch (e) {
+            ctx.fillStyle = '#ef4444';
+            ctx.font = '14px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillText(`Error: ${e.message}`, canvas.width / 2, canvas.height / 2);
+        }
+    }
+
+    // ---- attach events ----
+    canvas.onwheel = function(ev) {
+        ev.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        const zoom = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+        const newScale = Math.max(0.2, Math.min(5, scale * zoom));
+        // zoom toward cursor
+        offsetX = mx - (mx - offsetX) * (newScale / scale);
+        offsetY = my - (my - offsetY) * (newScale / scale);
+        scale = newScale;
+        redraw();
+    };
+
+    canvas.onmousedown = function(ev) {
+        const r = canvas.getBoundingClientRect();
+        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        const found = findNode(mx, my);
+        if (found) {
+            dragNode = found;
+            dragStartX = mx; dragStartY = my;
+            dragOrigX = found.x; dragOrigY = found.y;
+            canvas.style.cursor = 'grabbing';
+        } else {
+            panning = true;
+            dragStartX = mx; dragStartY = my;
+            dragOrigX = offsetX; dragOrigY = offsetY;
+            canvas.style.cursor = 'grabbing';
+        }
+    };
+
+    canvas.onmousemove = function(ev) {
+        const r = canvas.getBoundingClientRect();
+        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        if (dragNode) {
+            const orig = screenToCanvas(dragStartX, dragStartY);
+            const cur = screenToCanvas(mx, my);
+            dragNode.x = dragOrigX + (cur.x - orig.x);
+            dragNode.y = dragOrigY + (cur.y - orig.y);
+            redraw();
+        } else if (panning) {
+            offsetX = dragOrigX + (mx - dragStartX);
+            offsetY = dragOrigY + (my - dragStartY);
+            redraw();
+        } else {
+            const found = findNode(mx, my);
+            if (found !== hoveredNode) {
+                hoveredNode = found;
+                canvas.title = found ? found.label : '';
+            }
+            canvas.style.cursor = found ? 'grab' : 'default';
+        }
+    };
+
+    canvas.onmouseup = canvas.onmouseleave = function() {
+        if (dragNode) {
+            dragNode = null;
+            canvas.style.cursor = 'default';
+            redraw();
+        }
+        if (panning) {
+            panning = false;
+            canvas.style.cursor = 'default';
+        }
+    };
+
+    await loadGraph();
 }
 
 // ════════════════════════════════════════════
@@ -680,7 +1240,7 @@ window.executeMcpTool = async function() {
 async function executeMcpViaHttp(tool, params) {
     // use available HTTP APIs for common tools
     const toolApis = {
-        ontology_get_entities: () => apiGet('/api/entities'),
+        ontology_get_entities: () => apiGet('/api/entity-types'),
         ontology_get_relationships: () => apiGet('/api/relationships'),
         ontology_get_instances: (p) => apiGet(`/api/instances/${encodeURIComponent(p.type || '')}`),
         ontology_reason: (p) => apiPost('/api/reason', { question: p.question, depth: p.depth || undefined, cache_bypass: p.cache_bypass === 'true' }),
@@ -701,4 +1261,8 @@ function esc(s) {
 }
 
 // ── Init ──
-document.addEventListener('DOMContentLoaded', initRouter);
+document.addEventListener('DOMContentLoaded', () => {
+    updateAuthUI();
+    if (!isLoggedIn()) showLoginModal();
+    initRouter();
+});

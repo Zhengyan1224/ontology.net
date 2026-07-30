@@ -111,6 +111,18 @@ public class ScanResponse
     public List<RelationshipSuggestion> Relationships { get; set; } = [];
 }
 
+public class SuggestResponse
+{
+    public string DataSource { get; set; } = string.Empty;
+    public List<EntitySuggestion> Entities { get; set; } = [];
+    public List<RelationshipSuggestion> Relationships { get; set; } = [];
+}
+
+public class ApplySuggestResponse
+{
+    public List<string> Applied { get; set; } = [];
+}
+
 public class ScanAndSuggestResponse
 {
     public List<TableSchema> Tables { get; set; } = [];

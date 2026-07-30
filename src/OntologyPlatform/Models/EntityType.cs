@@ -10,6 +10,7 @@ public class EntityType
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     public string Status { get; set; } = "active";
+    public string? DataGroup { get; set; }
     public List<string> RelatedEntityTypes { get; set; } = [];
     public List<string> Rules { get; set; } = [];
 }

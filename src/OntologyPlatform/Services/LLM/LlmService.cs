@@ -45,7 +45,7 @@ public class OpenAiLlmService : ILlmService
             }
         };
 
-        var response = await _chatHttp.PostAsJsonAsync("/chat/completions", body, JsonOptions);
+        var response = await _chatHttp.PostAsJsonAsync("chat/completions", body, JsonOptions);
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<ChatResponse>(JsonOptions);
         return result?.Choices?.FirstOrDefault()?.Message?.Content ?? "";
@@ -60,14 +60,32 @@ public class OpenAiLlmService : ILlmService
             {
                 new { role = "system", content = systemPrompt },
                 new { role = "user", content = userMessage }
-            },
-            response_format = new { type = "json_object" }
+            }
         };
 
-        var response = await _chatHttp.PostAsJsonAsync("/chat/completions", body, JsonOptions);
+        var response = await _chatHttp.PostAsJsonAsync("chat/completions", body, JsonOptions);
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<ChatResponse>(JsonOptions);
         var content = result?.Choices?.FirstOrDefault()?.Message?.Content ?? "{}";
+        return DeserializeStructured<T>(content);
+    }
+
+    private static T DeserializeStructured<T>(string content)
+    {
+        content = content.Trim();
+        var start = content.IndexOf('[');
+        var end = content.LastIndexOf(']');
+        if (start >= 0 && end > start)
+        {
+            content = content[start..(end + 1)];
+        }
+        else
+        {
+            start = content.IndexOf('{');
+            end = content.LastIndexOf('}');
+            if (start >= 0 && end > start)
+                content = content[start..(end + 1)];
+        }
         return JsonSerializer.Deserialize<T>(content, JsonOptions) ?? throw new InvalidOperationException("Failed to deserialize structured response");
     }
 
@@ -79,7 +97,7 @@ public class OpenAiLlmService : ILlmService
             input = text
         };
 
-        var response = await _embeddingHttp.PostAsJsonAsync("/embeddings", body, JsonOptions);
+        var response = await _embeddingHttp.PostAsJsonAsync("embeddings", body, JsonOptions);
         response.EnsureSuccessStatusCode();
         var result = await response.Content.ReadFromJsonAsync<EmbeddingResponse>(JsonOptions);
         return result?.Data?.FirstOrDefault()?.Embedding ?? [];
@@ -98,7 +116,7 @@ public class OpenAiLlmService : ILlmService
             stream = true
         };
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/chat/completions")
+        using var request = new HttpRequestMessage(HttpMethod.Post, "chat/completions")
         {
             Content = JsonContent.Create(body, options: JsonOptions)
         };

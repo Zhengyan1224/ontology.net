@@ -13,16 +13,13 @@ public class RelationshipRepository
         _neo4j = neo4j;
     }
 
-    public virtual async Task<List<Relationship>> GetAllAsync(string? filter = null)
+    public virtual async Task<List<Relationship>> GetAllAsync(string? filter = null, string? dataGroup = null)
     {
-        var cypher = """
-            MATCH (r:Relationship)
-            WHERE r.status = 'active'
-            """ + (filter != null ? " AND r.name CONTAINS $filter" : "") + """
-            RETURN r
-            ORDER BY r.name
-            """;
-        var records = await _neo4j.ReadAsync(cypher, filter != null ? new { filter } : null);
+        var where = "r.status = 'active'";
+        if (filter != null) where += " AND r.name CONTAINS $filter";
+        if (dataGroup != null) where += " AND r.dataGroup = $dataGroup";
+        var cypher = $"MATCH (r:Relationship)\nWHERE {where}\nRETURN r\nORDER BY r.name\n";
+        var records = await _neo4j.ReadAsync(cypher, filter != null ? (dataGroup != null ? new { filter, dataGroup } : new { filter }) : (dataGroup != null ? new { dataGroup } : null));
         return records.Select(MapToRelationship).ToList();
     }
 
@@ -37,7 +34,7 @@ public class RelationshipRepository
         return MapToRelationship(records[0]);
     }
 
-    public virtual async Task CreateAsync(Relationship relationship)
+    public virtual async Task CreateAsync(Relationship relationship, string? dataGroup = null)
     {
         var cypher = """
             CREATE (r:Relationship {
@@ -47,6 +44,7 @@ public class RelationshipRepository
                 targetEntityType: $targetEntityType,
                 sourceLabel: $sourceLabel,
                 targetLabel: $targetLabel,
+                dataGroup: $dataGroup,
                 status: $status,
                 createdAt: $createdAt
             })
@@ -54,14 +52,15 @@ public class RelationshipRepository
             """;
         await _neo4j.WriteAsync(cypher, new
         {
-            relationship.Name,
-            relationship.Description,
-            relationship.SourceEntityType,
-            relationship.TargetEntityType,
-            relationship.SourceLabel,
-            relationship.TargetLabel,
-            relationship.Status,
-            relationship.CreatedAt
+            name = relationship.Name,
+            description = relationship.Description,
+            sourceEntityType = relationship.SourceEntityType,
+            targetEntityType = relationship.TargetEntityType,
+            sourceLabel = relationship.SourceLabel,
+            targetLabel = relationship.TargetLabel,
+            dataGroup,
+            status = relationship.Status,
+            createdAt = relationship.CreatedAt
         });
 
         var edgeCypher = """
@@ -101,6 +100,39 @@ public class RelationshipRepository
         await _neo4j.WriteAsync(nodeCypher, new { name });
     }
 
+    public async Task DeleteByGroupAsync(string dataGroup)
+    {
+        var cypher = """
+            MATCH (r:Relationship {dataGroup: $dataGroup})
+            DELETE r
+            """;
+        await _neo4j.WriteAsync(cypher, new { dataGroup });
+    }
+
+    public async Task UpdateAsync(string name, Relationship relationship)
+    {
+        var cypher = """
+            MATCH (r:Relationship {name: $name})
+            SET r.description = $description,
+                r.sourceEntityType = $sourceEntityType,
+                r.targetEntityType = $targetEntityType,
+                r.sourceLabel = $sourceLabel,
+                r.targetLabel = $targetLabel,
+                r.updatedAt = $updatedAt
+            RETURN r
+            """;
+        await _neo4j.WriteAsync(cypher, new
+        {
+            name,
+            description = relationship.Description,
+            sourceEntityType = relationship.SourceEntityType,
+            targetEntityType = relationship.TargetEntityType,
+            sourceLabel = relationship.SourceLabel,
+            targetLabel = relationship.TargetLabel,
+            updatedAt = DateTime.UtcNow
+        });
+    }
+
     private static Relationship MapToRelationship(IRecord record)
     {
         var node = record["r"].As<INode>();
@@ -113,8 +145,17 @@ public class RelationshipRepository
             TargetEntityType = props["targetEntityType"].As<string>(),
             SourceLabel = props.GetValueOrDefault("sourceLabel")?.As<string>(),
             TargetLabel = props.GetValueOrDefault("targetLabel")?.As<string>(),
+            DataGroup = props.GetValueOrDefault("dataGroup")?.As<string>(),
             Status = props.GetValueOrDefault("status")?.As<string>() ?? "active",
-            CreatedAt = props.GetValueOrDefault("createdAt")?.As<DateTime>() ?? DateTime.UtcNow
+            CreatedAt = ReadDateTime(props.GetValueOrDefault("createdAt"))
         };
+    }
+
+    private static DateTime ReadDateTime(object? value)
+    {
+        if (value == null) return DateTime.UtcNow;
+        if (value is ZonedDateTime zdt) return zdt.UtcDateTime;
+        if (value is DateTime dt) return dt;
+        return DateTime.UtcNow;
     }
 }

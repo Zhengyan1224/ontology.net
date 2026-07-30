@@ -14,16 +14,13 @@ public class EntityTypeRepository
         _neo4j = neo4j;
     }
 
-    public virtual async Task<List<EntityType>> GetAllAsync(string? filter = null)
+    public virtual async Task<List<EntityType>> GetAllAsync(string? filter = null, string? dataGroup = null)
     {
-        var cypher = """
-            MATCH (e:EntityType)
-            WHERE e.status = 'active'
-            """ + (filter != null ? " AND (e.name CONTAINS $filter OR e.description CONTAINS $filter)" : "") + """
-            RETURN e
-            ORDER BY e.name
-            """;
-        var records = await _neo4j.ReadAsync(cypher, filter != null ? new { filter } : null);
+        var where = "e.status = 'active'";
+        if (filter != null) where += " AND e.name CONTAINS $filter";
+        if (dataGroup != null) where += " AND e.dataGroup = $dataGroup";
+        var cypher = $"MATCH (e:EntityType)\nWHERE {where}\nRETURN e\nORDER BY e.name\n";
+        var records = await _neo4j.ReadAsync(cypher, filter != null ? (dataGroup != null ? new { filter, dataGroup } : new { filter }) : (dataGroup != null ? new { dataGroup } : null));
         return records.Select(r => MapToEntityType(r, "e")).ToList();
     }
 
@@ -46,7 +43,7 @@ public class EntityTypeRepository
         return entity;
     }
 
-    public virtual async Task CreateAsync(EntityType entity)
+    public virtual async Task CreateAsync(EntityType entity, string? dataGroup = null)
     {
         var cypher = """
             CREATE (e:EntityType {
@@ -55,6 +52,7 @@ public class EntityTypeRepository
                 domain: $domain,
                 attributes: $attributes,
                 parentEntityType: $parentEntityType,
+                dataGroup: $dataGroup,
                 status: $status,
                 createdAt: $createdAt,
                 updatedAt: $updatedAt
@@ -63,14 +61,15 @@ public class EntityTypeRepository
             """;
         await _neo4j.WriteAsync(cypher, new
         {
-            entity.Name,
-            entity.Description,
-            entity.Domain,
+            name = entity.Name,
+            description = entity.Description,
+            domain = entity.Domain,
             attributes = JsonSerializer.Serialize(entity.Attributes),
-            entity.ParentEntityType,
-            entity.Status,
-            entity.CreatedAt,
-            entity.UpdatedAt
+            parentEntityType = entity.ParentEntityType,
+            dataGroup,
+            status = entity.Status,
+            createdAt = entity.CreatedAt,
+            updatedAt = entity.UpdatedAt
         });
 
         if (!string.IsNullOrEmpty(entity.ParentEntityType))
@@ -97,11 +96,11 @@ public class EntityTypeRepository
         await _neo4j.WriteAsync(cypher, new
         {
             name,
-            entity.Description,
-            entity.Domain,
+            description = entity.Description,
+            domain = entity.Domain,
             attributes = JsonSerializer.Serialize(entity.Attributes),
-            entity.ParentEntityType,
-            entity.UpdatedAt
+            parentEntityType = entity.ParentEntityType,
+            updatedAt = entity.UpdatedAt
         });
     }
 
@@ -124,6 +123,16 @@ public class EntityTypeRepository
         await _neo4j.WriteAsync(cypher, new { name, updatedAt = DateTime.UtcNow });
     }
 
+    public async Task DeleteByGroupAsync(string dataGroup)
+    {
+        var cypher = """
+            MATCH (e:EntityType {dataGroup: $dataGroup})
+            OPTIONAL MATCH (e)-[r]-()
+            DELETE r, e
+            """;
+        await _neo4j.WriteAsync(cypher, new { dataGroup });
+    }
+
     private static EntityType MapToEntityType(IRecord record, string key = "e")
     {
         var node = record[key].As<INode>();
@@ -135,10 +144,19 @@ public class EntityTypeRepository
             Domain = props.GetValueOrDefault("domain")?.As<string>(),
             Attributes = DeserializeAttributes(props.GetValueOrDefault("attributes")),
             ParentEntityType = props.GetValueOrDefault("parentEntityType")?.As<string>(),
+            DataGroup = props.GetValueOrDefault("dataGroup")?.As<string>(),
             Status = props.GetValueOrDefault("status")?.As<string>() ?? "active",
-            CreatedAt = props.GetValueOrDefault("createdAt")?.As<DateTime>() ?? DateTime.UtcNow,
-            UpdatedAt = props.GetValueOrDefault("updatedAt")?.As<DateTime>() ?? DateTime.UtcNow
+            CreatedAt = ReadDateTime(props.GetValueOrDefault("createdAt")),
+            UpdatedAt = ReadDateTime(props.GetValueOrDefault("updatedAt"))
         };
+    }
+
+    private static DateTime ReadDateTime(object? value)
+    {
+        if (value == null) return DateTime.UtcNow;
+        if (value is ZonedDateTime zdt) return zdt.UtcDateTime;
+        if (value is DateTime dt) return dt;
+        return DateTime.UtcNow;
     }
 
     private static List<EntityAttribute> DeserializeAttributes(object? value)

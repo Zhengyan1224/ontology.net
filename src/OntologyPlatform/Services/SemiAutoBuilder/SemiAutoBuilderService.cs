@@ -47,10 +47,10 @@ public class SemiAutoBuilderService
                 {
                     "name": "EntityName",
                     "description": "Description of the entity",
-                    "suggestedTable": "table_name",
+                    "suggested_table": "table_name",
                     "confidence": 0.0-1.0,
                     "attributes": [
-                        {"name": "column_name", "dataType": "string|int|decimal|datetime|bool"}
+                        {"name": "column_name", "data_type": "string|int|decimal|datetime|bool"}
                     ]
                 }
             ]
@@ -73,17 +73,29 @@ public class SemiAutoBuilderService
             Tables:
             {{JsonSerializer.Serialize(tables)}}
 
-            Entities:
-            {{JsonSerializer.Serialize(entities)}}
+            Entities (use these exact names for source_entity and target_entity):
+            {{JsonSerializer.Serialize(entities.Select(e => e.Name))}}
 
-            Return JSON array:
+            Return JSON array. Each relationship MUST have non-empty source_entity and target_entity
+            matching entity names from the list above:
             [
                 {
                     "name": "relationship_name",
-                    "sourceEntity": "SourceEntityName",
-                    "targetEntity": "TargetEntityName",
+                    "source_entity": "ExactEntityName",
+                    "target_entity": "ExactEntityName",
                     "description": "Description",
                     "confidence": 0.0-1.0
+                }
+            ]
+
+            Example:
+            [
+                {
+                    "name": "belongs_to",
+                    "source_entity": "Product",
+                    "target_entity": "Category",
+                    "description": "Product belongs to a category",
+                    "confidence": 0.95
                 }
             ]
             """;
