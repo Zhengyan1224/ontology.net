@@ -106,6 +106,7 @@ namespace OntologyPlatform;
 [JsonSerializable(typeof(CreateVersionRequest))]
 [JsonSerializable(typeof(RelationshipSuggestionRequest))]
 [JsonSerializable(typeof(LoginRequest))]
+[JsonSerializable(typeof(ChangePasswordRequest))]
 [JsonSerializable(typeof(RecommendRequest))]
 [JsonSerializable(typeof(HealthCheckResponse))]
 [JsonSerializable(typeof(SseTokenEvent))]
@@ -141,6 +142,10 @@ namespace OntologyPlatform;
 [JsonSerializable(typeof(ImportSummaryResponse))]
 [JsonSerializable(typeof(OntologyContext))]
 [JsonSerializable(typeof(RuleMatchResult))]
+[JsonSerializable(typeof(GraphChatRequest))]
+[JsonSerializable(typeof(GraphChatResponse))]
+[JsonSerializable(typeof(GraphEditOperation))]
+[JsonSerializable(typeof(List<GraphEditOperation>))]
 public partial class AppJsonSerializerContext : JsonSerializerContext
 {
 }

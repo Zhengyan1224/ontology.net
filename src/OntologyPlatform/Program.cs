@@ -207,6 +207,16 @@ if (!string.IsNullOrEmpty(pathBase))
     app.UsePathBase(pathBase);
 }
 
+app.MapGet("/__probe__", (HttpContext ctx) => Results.Ok(new
+{
+    ConfigPathBase = pathBase,
+    ReqPathBase = ctx.Request.PathBase.Value,
+    ReqPath = ctx.Request.Path.Value,
+    Env = app.Environment.EnvironmentName,
+    ASPNETCORE_ENV = Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"),
+    ContentRoot = app.Environment.ContentRootPath
+})).AllowAnonymous();
+
 app.MapOpenApi();
 
 app.UseMiddleware<OntologyPlatform.Services.Middleware.ExceptionMiddleware>();
@@ -257,6 +267,16 @@ authApi.MapPost("/login", (UserStore users, JwtConfig config, LoginRequest req) 
     };
     var token = tokenHandler.CreateToken(tokenDescriptor);
     return Results.Ok(new LoginResponse { Token = tokenHandler.WriteToken(token) });
+});
+
+authApi.MapPut("/password", (UserStore users, HttpContext ctx, ChangePasswordRequest req) =>
+{
+    var username = ctx.User.Identity?.Name;
+    if (string.IsNullOrEmpty(username))
+        return Results.Unauthorized();
+    if (!users.ChangePassword(username, req.OldPassword, req.NewPassword))
+        return Results.BadRequest(new McpError { Code = "INVALID_PASSWORD", Message = "Old password is incorrect" });
+    return Results.Ok(new { message = "Password changed successfully" });
 });
 
 api.MapGet("/entity-types", async (EntityTypeRepository repo, string? filter, string? group) =>
@@ -437,6 +457,103 @@ api.MapPost("/import/rules", async (OntologyPlatform.Services.Import.ImportServi
 
 api.MapPost("/rules/recommend", async (OntologyPlatform.Services.Recommendation.RuleRecommendationService svc, RecommendRequest req) =>
     Results.Ok(await svc.RecommendAsync(req.Hint)));
+
+api.MapPost("/chat/graph", async (EntityTypeRepository entityRepo, RelationshipRepository relationshipRepo, OntologyPlatform.Repositories.RuleRepository ruleRepo, ILlmService llm, GraphChatRequest req) =>
+{
+    var entities = await entityRepo.GetAllAsync();
+    var relationships = await relationshipRepo.GetAllAsync();
+    var rules = await ruleRepo.GetAllAsync();
+
+    var ontologyContext = JsonSerializer.Serialize(new { entities, relationships, rules }, AppJsonSerializerContext.Default.OntologyContext);
+    var systemPrompt = """
+You are an ontology editor. The user wants to modify the ontology graph via natural language.
+Current ontology context:
+""" + ontologyContext + """
+
+Respond with a JSON array of operations. Each operation has:
+- "operation": one of "create_entity", "update_entity", "delete_entity", "create_relationship", "delete_relationship", "create_rule", "update_rule", "delete_rule"
+- "entity": entity object (for create/update_entity) with fields: name, description, domain, attributes (array of {name, data_type, required}), parent_entity_type
+- "entity_name": name of the entity to delete/update
+- "relationship": relationship object (for create_relationship) with fields: name, description, source_entity_type, target_entity_type, source_label, target_label
+- "relationship_name": name of the relationship to delete
+- "rule": rule object (for create_rule) with fields: name, condition_nl, action_nl, applies_to_entity_types, priority, state
+- "rule_name": name of the rule to delete/update
+
+Only return the JSON array, no other text.
+""";
+
+    try
+    {
+        var operations = await llm.ChatStructuredAsync<List<GraphEditOperation>>(systemPrompt, req.Message);
+        var applied = new List<string>();
+        var errors = new List<string>();
+
+        foreach (var op in operations ?? [])
+        {
+            try
+            {
+                switch (op.Operation)
+                {
+                    case "create_entity" when op.Entity != null:
+                        op.Entity.CreatedAt = DateTime.UtcNow;
+                        op.Entity.UpdatedAt = DateTime.UtcNow;
+                        await entityRepo.CreateAsync(op.Entity);
+                        applied.Add($"Created entity '{op.Entity.Name}'");
+                        break;
+                    case "update_entity" when op.EntityName != null && op.Entity != null:
+                        op.Entity.UpdatedAt = DateTime.UtcNow;
+                        await entityRepo.UpdateAsync(op.EntityName, op.Entity);
+                        applied.Add($"Updated entity '{op.EntityName}'");
+                        break;
+                    case "delete_entity" when op.EntityName != null:
+                        await entityRepo.SoftDeleteAsync(op.EntityName);
+                        applied.Add($"Deleted entity '{op.EntityName}'");
+                        break;
+                    case "create_relationship" when op.Relationship != null:
+                        op.Relationship.CreatedAt = DateTime.UtcNow;
+                        await relationshipRepo.CreateAsync(op.Relationship);
+                        applied.Add($"Created relationship '{op.Relationship.Name}'");
+                        break;
+                    case "delete_relationship" when op.RelationshipName != null:
+                        await relationshipRepo.DeleteAsync(op.RelationshipName);
+                        applied.Add($"Deleted relationship '{op.RelationshipName}'");
+                        break;
+                    case "create_rule" when op.Rule != null:
+                        op.Rule.CreatedAt = DateTime.UtcNow;
+                        await ruleRepo.CreateAsync(op.Rule);
+                        applied.Add($"Created rule '{op.Rule.Name}'");
+                        break;
+                    case "update_rule" when op.RuleName != null && op.Rule != null:
+                        op.Rule.UpdatedAt = DateTime.UtcNow;
+                        await ruleRepo.UpdateAsync(op.RuleName, op.Rule);
+                        applied.Add($"Updated rule '{op.RuleName}'");
+                        break;
+                    case "delete_rule" when op.RuleName != null:
+                        await ruleRepo.DeleteAsync(op.RuleName);
+                        applied.Add($"Deleted rule '{op.RuleName}'");
+                        break;
+                    default:
+                        errors.Add($"Unknown operation: {op.Operation}");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"Error executing {op.Operation}: {ex.Message}");
+            }
+        }
+
+        var reply = applied.Count > 0
+            ? $"Done: {string.Join(", ", applied)}" + (errors.Count > 0 ? $"\nErrors: {string.Join(", ", errors)}" : "")
+            : "I couldn't determine what changes to make. Please be more specific.";
+
+        return Results.Ok(new GraphChatResponse { Reply = reply, Applied = applied, Errors = errors });
+    }
+    catch (Exception ex)
+    {
+        return Results.Ok(new GraphChatResponse { Reply = $"Error processing request: {ex.Message}", Errors = [ex.Message] });
+    }
+});
 
 api.MapGet("/reason/stream", async (ReasoningService reasoner, ContextRetrievalService contextRetrieval, ILlmService llm, HttpContext ctx, CancellationToken ct) =>
 {
@@ -886,7 +1003,36 @@ public record LoginRequest
     public string Password { get; set; } = string.Empty;
 }
 
+public record ChangePasswordRequest
+{
+    public string OldPassword { get; set; } = string.Empty;
+    public string NewPassword { get; set; } = string.Empty;
+}
+
 public record RecommendRequest
 {
     public string? Hint { get; set; }
+}
+
+public record GraphChatRequest
+{
+    public string Message { get; set; } = string.Empty;
+}
+
+public record GraphEditOperation
+{
+    public string Operation { get; set; } = string.Empty; // create_entity, update_entity, delete_entity, create_relationship, delete_relationship, create_rule, update_rule, delete_rule
+    public EntityType? Entity { get; set; }
+    public string? EntityName { get; set; }
+    public Relationship? Relationship { get; set; }
+    public string? RelationshipName { get; set; }
+    public BusinessRule? Rule { get; set; }
+    public string? RuleName { get; set; }
+}
+
+public record GraphChatResponse
+{
+    public string Reply { get; set; } = string.Empty;
+    public List<string> Applied { get; set; } = [];
+    public List<string> Errors { get; set; } = [];
 }

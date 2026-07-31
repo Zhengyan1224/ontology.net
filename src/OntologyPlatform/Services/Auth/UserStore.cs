@@ -11,4 +11,12 @@ public class UserStore
     {
         return _users.TryGetValue(username, out var pw) && pw == password;
     }
+
+    public bool ChangePassword(string username, string oldPassword, string newPassword)
+    {
+        if (!_users.TryGetValue(username, out var pw) || pw != oldPassword)
+            return false;
+        _users[username] = newPassword;
+        return true;
+    }
 }

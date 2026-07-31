@@ -119,11 +119,43 @@ window.submitLogin = async function() {
 
 window.toggleAuth = function() {
     if (isLoggedIn()) {
-        setToken(null);
-        toast('Logged out', 'info');
-        renderPage(location.hash.slice(1) || 'dashboard');
+        const existing = document.getElementById('profile-overlay');
+        if (existing) existing.remove();
+        const overlay = document.createElement('div');
+        overlay.id = 'profile-overlay';
+        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:9999';
+        overlay.innerHTML = `
+            <div class="card" style="width:360px;padding:2rem">
+                <h2 style="margin:0 0 1rem">Profile</h2>
+                <div class="form-group"><label>Current Password</label><input type="password" id="pf-old-pass" placeholder="Current password"></div>
+                <div class="form-group"><label>New Password</label><input type="password" id="pf-new-pass" placeholder="Enter new password"></div>
+                <div class="form-group"><label>Confirm Password</label><input type="password" id="pf-confirm-pass" placeholder="Confirm new password"></div>
+                <div class="flex gap-1" style="align-items:center">
+                    <button class="btn btn-primary" onclick="changePassword()">Change Password</button>
+                    <button class="btn btn-danger" onclick="setToken(null);document.getElementById('profile-overlay')?.remove();toast('Logged out','info');renderPage(location.hash.slice(1)||'dashboard')">Logout</button>
+                    <button class="btn" onclick="this.closest('#profile-overlay').remove()">Cancel</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(overlay);
     } else {
         showLoginModal();
+    }
+};
+
+window.changePassword = async function() {
+    const oldPass = document.getElementById('pf-old-pass')?.value?.trim();
+    const newPass = document.getElementById('pf-new-pass')?.value?.trim();
+    const confirmPass = document.getElementById('pf-confirm-pass')?.value?.trim();
+    if (!oldPass) { toast('Enter current password', 'error'); return; }
+    if (!newPass || newPass.length < 4) { toast('Password must be at least 4 characters', 'error'); return; }
+    if (newPass !== confirmPass) { toast('Passwords do not match', 'error'); return; }
+    try {
+        await api('/api/auth/password', { method: 'PUT', body: JSON.stringify({ old_password: oldPass, new_password: newPass }) });
+        toast('Password changed', 'success');
+        document.getElementById('profile-overlay')?.remove();
+    } catch (e) {
+        toast('Error: ' + e.message, 'error');
     }
 };
 
@@ -131,7 +163,7 @@ window.toggleAuth = function() {
 function renderPage(page) {
     const content = $('#page-content');
     showLoading(content);
-    const pages = { dashboard: renderDashboard, entities: renderEntities, reason: renderReason, datasources: renderDatasources, graph: renderGraph, mcp: renderMcp };
+    const pages = { dashboard: renderDashboard, entities: renderEntities, reason: renderReason, datasources: renderDatasources, graph: renderGraph, chat: renderChat, mcp: renderMcp };
     (pages[page] || renderDashboard)(content);
 }
 
@@ -366,6 +398,27 @@ async function showEntity(name) {
     showLoading(el);
     try {
         const e = await apiGet(`/api/entity-types/${encodeURIComponent(name)}`);
+        const ruleNames = e.rules || [];
+        let rulesHtml = '';
+        if (ruleNames.length > 0) {
+            const allRules = await apiGet(`/api/rules?entity=${encodeURIComponent(e.name)}`).catch(() => []);
+            rulesHtml = allRules.length > 0 ? `
+                <table><thead><tr><th>Name</th><th>Condition</th><th>Action</th><th>Priority</th><th>State</th><th></th></tr></thead><tbody>
+                    ${allRules.map(r => `<tr>
+                        <td><strong>${esc(r.name)}</strong></td>
+                        <td class="text-muted">${esc(r.condition_nl || '')}</td>
+                        <td class="text-muted">${esc(r.action_nl || '')}</td>
+                        <td>${r.priority || 100}</td>
+                        <td class="text-sm">${esc(r.state || 'draft')}</td>
+                        <td>
+                            <button class="btn btn-sm" onclick="showRuleForm('${esc(r.name)}','${esc(e.name)}')">Edit</button>
+                            <button class="btn btn-sm btn-danger" onclick="deleteRule('${esc(r.name)}','${esc(e.name)}')">Delete</button>
+                        </td>
+                    </tr>`).join('')}
+                </tbody></table>` : '<div class="text-sm text-muted">No rules found.</div>';
+        } else {
+            rulesHtml = '<div class="text-sm text-muted">None</div>';
+        }
         el.innerHTML = `
             <div class="page-header">
                 <h1>${esc(e.name)}</h1>
@@ -379,7 +432,7 @@ async function showEntity(name) {
                 <div class="card-header">Attributes (${(e.attributes || []).length})</div>
                 ${(e.attributes || []).length === 0 ? '<div class="text-sm text-muted">None</div>' : `
                 <table><thead><tr><th>Name</th><th>Type</th><th>Required</th></tr></thead><tbody>
-                    ${e.attributes.map(a => `<tr><td>${esc(a.name)}</td><td>${esc(a.dataType || 'string')}</td><td>${a.required ? 'Yes' : 'No'}</td></tr>`).join('')}
+                    ${e.attributes.map(a => `<tr><td>${esc(a.name)}</td><td>${esc(a.data_type || 'string')}</td><td>${a.required ? 'Yes' : 'No'}</td></tr>`).join('')}
                 </tbody></table>`}
             </div>
             <div class="card">
@@ -390,9 +443,8 @@ async function showEntity(name) {
                 </tbody></table>`}
             </div>
             <div class="card">
-                <div class="card-header">Business Rules (${(e.rules || []).length})</div>
-                ${(e.rules || []).length === 0 ? '<div class="text-sm text-muted">None</div>' : `
-                ${e.rules.map(r => `<div class="chain-step">${esc(r.name)}: ${esc(r.description || r.conditionNl || '')}</div>`).join('')}`}
+                <div class="card-header">Business Rules (${ruleNames.length}) <button class="btn btn-sm" onclick="showRuleForm(null,'${esc(e.name)}')" style="float:right">+ New Rule</button></div>
+                ${rulesHtml}
             </div>
         `;
     } catch (err) {
@@ -484,6 +536,75 @@ window.deleteEntity = async function(name) {
         await api(`/api/entity-types/${encodeURIComponent(name)}`, { method: 'DELETE' });
         toast('Entity deleted', 'success');
         await loadEntities();
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
+
+window.showRuleForm = async function(name, entityName) {
+    const existing = document.getElementById('rule-form');
+    if (existing) existing.remove();
+    let rule = { name: '', condition_nl: '', action_nl: '', applies_to_entity_types: [], priority: 100, state: 'draft' };
+    if (name) {
+        try {
+            rule = await apiGet(`/api/rules/${encodeURIComponent(name)}`);
+        } catch (e) { toast('Error loading rule', 'error'); return; }
+    }
+    const appliedEntities = rule.applies_to_entity_types || (entityName ? [entityName] : []);
+    const html = `
+        <div class="modal-overlay" id="rule-form">
+            <div class="modal">
+                <h3>${name ? 'Edit' : 'New'} Business Rule</h3>
+                <div class="form-group"><label>Name</label><input id="rf-name" value="${esc(rule.name)}" ${name ? 'readonly' : ''}></div>
+                <div class="form-group"><label>Condition (Natural Language)</label><textarea id="rf-cond" rows="3" placeholder="e.g. Customer age must be greater than 18">${esc(rule.condition_nl || '')}</textarea></div>
+                <div class="form-group"><label>Action (Natural Language)</label><textarea id="rf-act" rows="3" placeholder="e.g. Reject the order and notify compliance">${esc(rule.action_nl || '')}</textarea></div>
+                <div class="form-group"><label>Applies To Entities (comma-separated)</label><input id="rf-entities" value="${esc(appliedEntities.join(', '))}" placeholder="Customer, Order"></div>
+                <div class="form-group"><label>Priority (lower = higher)</label><input id="rf-priority" type="number" value="${rule.priority || 100}"></div>
+                <div class="form-group"><label>State</label><select id="rf-state">
+                    <option value="draft"${(rule.state || 'draft') === 'draft' ? ' selected' : ''}>draft</option>
+                    <option value="active"${rule.state === 'active' ? ' selected' : ''}>active</option>
+                    <option value="deprecated"${rule.state === 'deprecated' ? ' selected' : ''}>deprecated</option>
+                </select></div>
+                <div class="flex gap-1 mt-1">
+                    <button class="btn btn-primary" onclick="saveRule('${esc(name || '')}','${esc(entityName || '')}')">Save</button>
+                    <button class="btn" onclick="closeModal('rule-form')">Cancel</button>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.insertAdjacentHTML('beforeend', html);
+};
+
+window.saveRule = async function(name, entityName) {
+    const entities = document.getElementById('rf-entities').value.split(',').map(s => s.trim()).filter(Boolean);
+    const data = {
+        name: document.getElementById('rf-name').value,
+        condition_nl: document.getElementById('rf-cond').value,
+        action_nl: document.getElementById('rf-act').value,
+        applies_to_entity_types: entities,
+        priority: parseInt(document.getElementById('rf-priority').value) || 100,
+        state: document.getElementById('rf-state').value
+    };
+    try {
+        if (name) {
+            await api(`/api/rules/${encodeURIComponent(name)}`, { method: 'PUT', body: JSON.stringify(data) });
+        } else {
+            await api('/api/rules', { method: 'POST', body: JSON.stringify(data) });
+        }
+        toast('Rule saved', 'success');
+        closeModal('rule-form');
+        if (entityName) showEntity(entityName);
+    } catch (e) {
+        toast(`Error: ${e.message}`, 'error');
+    }
+};
+
+window.deleteRule = async function(name, entityName) {
+    if (!confirm(`Delete rule "${name}"?`)) return;
+    try {
+        await api(`/api/rules/${encodeURIComponent(name)}`, { method: 'DELETE' });
+        toast('Rule deleted', 'success');
+        if (entityName) showEntity(entityName);
     } catch (e) {
         toast(`Error: ${e.message}`, 'error');
     }
@@ -1177,6 +1298,65 @@ const MCP_TOOLS = [
     { name: 'ontology_batch_reason', params: [{ name: 'questions', desc: 'JSON array of questions' }] },
     { name: 'ontology_trace', params: [{ name: 'decision_id', desc: 'Decision ID to trace' }] },
 ];
+
+// ════════════════════════════════════════════
+// Chat (LLM Graph Editor)
+// ════════════════════════════════════════════
+async function renderChat(el) {
+    el.innerHTML = `
+        <div class="page-header"><h1>Chat Graph Editor</h1></div>
+        <div class="card">
+            <p class="text-sm text-muted" style="margin-bottom:1rem">Describe what you want to change in the ontology — add entities, relationships, rules, or modify existing ones.</p>
+            <div id="chat-messages" style="max-height:400px;overflow-y:auto;margin-bottom:.75rem"></div>
+            <div class="flex gap-1">
+                <input type="text" id="chat-input" placeholder="e.g. Add a Product entity with name, price attributes" style="flex:1" onkeydown="if(event.key==='Enter') sendChatMessage()">
+                <button class="btn btn-primary" onclick="sendChatMessage()">Send</button>
+            </div>
+        </div>
+        <div id="chat-result"></div>
+    `;
+    addChatMessage('assistant', 'Hi! I can help you edit the ontology graph. Try something like:\n\n' +
+        '• "Add a Product entity with attributes: name (text), price (decimal)"\n' +
+        '• "Create a relationship: Customer places Order"\n' +
+        '• "Delete the entity OldEntity"\n' +
+        '• "Add a rule: if order total > 10000, require manager approval"');
+}
+
+window.addChatMessage = function(role, text) {
+    const container = $('#chat-messages');
+    if (!container) return;
+    const div = document.createElement('div');
+    div.style.cssText = 'padding:.5rem .75rem;margin-bottom:.5rem;border-radius:var(--radius);font-size:.875rem;' +
+        (role === 'user' ? 'background:var(--primary);color:#fff;text-align:right' : 'background:var(--surface);border:1px solid var(--border)');
+    div.textContent = (role === 'user' ? 'You: ' : 'AI: ') + text;
+    container.appendChild(div);
+    container.scrollTop = container.scrollHeight;
+};
+
+window.sendChatMessage = async function() {
+    const input = $('#chat-input');
+    const msg = input?.value?.trim();
+    if (!msg) return;
+    input.value = '';
+    addChatMessage('user', msg);
+    const result = $('#chat-result');
+    result.innerHTML = '<div class="loading"><div class="spinner"></div>Processing...</div>';
+    try {
+        const data = await apiPost('/api/chat/graph', { message: msg });
+        result.innerHTML = '';
+        if (data.reply) addChatMessage('assistant', data.reply);
+        if (data.applied && data.applied.length) {
+            const list = data.applied.map(a => '<li>' + esc(a) + '</li>').join('');
+            addChatMessage('assistant', '✅ Changes applied:\n' + data.applied.join('\n'));
+        }
+        if (data.errors && data.errors.length) {
+            addChatMessage('assistant', '❌ Errors:\n' + data.errors.join('\n'));
+        }
+    } catch (e) {
+        result.innerHTML = '';
+        addChatMessage('assistant', 'Error: ' + e.message);
+    }
+};
 
 async function renderMcp(el) {
     el.innerHTML = `

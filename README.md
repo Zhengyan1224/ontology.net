@@ -409,6 +409,14 @@ JWT、API Key 和 PathBase 配置在根级别：
 }
 ```
 
+### 默认账号
+
+| 用户名 | 密码 | 说明 |
+|--------|------|------|
+| `admin` | `admin123` | 系统管理员，可在 Dashboard 点击右上角 `Logout` → `Login` 登录，登录后在 Profile 中修改密码 |
+
+> 可在 `Services/Auth/UserStore.cs` 中修改默认凭据，或通过 `PUT /api/auth/password` 接口在线修改。
+
 ---
 
 ## API 概览
